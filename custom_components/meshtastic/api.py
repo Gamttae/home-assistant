@@ -9,7 +9,6 @@ import asyncio
 import base64
 import contextlib
 import hashlib
-from collections import deque
 from copy import deepcopy
 from datetime import timedelta
 from enum import StrEnum
@@ -135,45 +134,69 @@ class _StartupGate:
     """
     Hold gateway-naming events until the entry setup has subscribed every listener.
 
-    Listeners wait at the gate in arrival order, and release lets them through one per
-    event loop turn. A listener whose task was created just before release (a packet
-    that already arrived) has not run its first step yet when the gate opens: setting
-    one shared event would let it pass ahead of an earlier packet's listener that is
-    already waiting, and for a Store & Forward replay of a message the earlier live
-    copy brought in, the replay would record itself as the delivery and suppress the
-    live copy.
+    A listener takes a ticket when its packet arrives, before it waits for the gateway
+    to be confirmed, and the gate lets the tickets through in arrival order, one per
+    event loop turn. Without the tickets, a listener still resuming from the
+    confirmation wait could let a later packet's listener reach the gate first: a
+    Store & Forward replay that passed first would record itself as the delivery and
+    suppress an earlier live copy.
     """
 
     def __init__(self, *, held: bool) -> None:
         self._released = not held
-        self._waiters: deque[asyncio.Future[None]] = deque()
-        self._releasing = False
+        self._next_ticket = 0
+        self._turn = 0
+        self._waiting: dict[int, asyncio.Future[None]] = {}
+        self._gone: set[int] = set()
+        self._pumping = False
 
-    def release(self) -> None:
-        """Let the waiting listeners through, in arrival order."""
-        self._released = True
-        if not self._releasing:
-            self._releasing = True
-            self._release_next()
+    def take_ticket(self) -> int:
+        """Reserve this packet's place in arrival order."""
+        ticket = self._next_ticket
+        self._next_ticket += 1
+        return ticket
 
-    async def wait(self) -> None:
-        """Return once released and every waiter ahead has been let through."""
-        if self._released and not self._waiters and not self._releasing:
+    async def pass_gate(self, ticket: int) -> None:
+        """Return on this ticket's turn: after the release and after every earlier ticket."""
+        if self._released and ticket == self._turn and not self._waiting and not self._pumping:
+            self._turn += 1
             return
         waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._waiters.append(waiter)
+        self._waiting[ticket] = waiter
+        self._pump()
         await waiter
 
-    def _release_next(self) -> None:
-        # one waiter per loop turn: the woken listener publishes before the next
-        # waiter is woken, so a later arrival cannot overtake an earlier one
-        if not self._waiters:
-            self._releasing = False
+    def abandon(self, ticket: int) -> None:
+        """Give up a ticket whose listener stops before its turn (refused, no gateway, cancelled)."""
+        self._waiting.pop(ticket, None)
+        if ticket >= self._turn:
+            self._gone.add(ticket)
+        self._pump()
+
+    def release(self) -> None:
+        """Open the gate: waiting tickets pass in arrival order, one per loop turn."""
+        self._released = True
+        self._pump()
+
+    def _pump(self) -> None:
+        if not self._released or self._pumping:
             return
-        waiter = self._waiters.popleft()
+        while self._turn in self._gone:
+            self._gone.discard(self._turn)
+            self._turn += 1
+        waiter = self._waiting.pop(self._turn, None)
+        if waiter is None:
+            return  # the ticket whose turn it is has not reached the gate yet
+        self._pumping = True
+        self._turn += 1
         if not waiter.done():
             waiter.set_result(None)
-        asyncio.get_running_loop().call_soon(self._release_next)
+        # the woken listener publishes before the next ticket is let through
+        asyncio.get_running_loop().call_soon(self._end_turn)
+
+    def _end_turn(self) -> None:
+        self._pumping = False
+        self._pump()
 
 
 class MeshtasticApiClient:
@@ -402,19 +425,28 @@ class MeshtasticApiClient:
         event published before then is missed by both, and remembering the message as
         delivered would suppress the replay that would have reached them.
         """
-        while "num" not in self.get_own_node():
-            if self.identity_refused:
-                # terminal: no confirmation can follow a refused gateway
-                return None
-            if not await self._interface.connected_node_ready():
-                continue  # readiness was cleared again before this waiter resumed
-            if "num" not in self.get_own_node():
-                # a completed exchange that never identified the gateway names none
-                return None
-        # read the confirmed number before the wait: a reconnect during the wait
-        # clears the connected node, but the packet still came from this gateway
-        gateway_num = cast("int", self.get_own_node()["num"])
-        await self._startup_gate.wait()
+        # the ticket is taken before any wait, so the gate lets packets through in
+        # the order they arrived, whatever order their listeners reach the gate in
+        ticket = self._startup_gate.take_ticket()
+        passed = False
+        try:
+            while "num" not in self.get_own_node():
+                if self.identity_refused:
+                    # terminal: no confirmation can follow a refused gateway
+                    return None
+                if not await self._interface.connected_node_ready():
+                    continue  # readiness was cleared again before this waiter resumed
+                if "num" not in self.get_own_node():
+                    # a completed exchange that never identified the gateway names none
+                    return None
+            # read the confirmed number before the wait: a reconnect during the wait
+            # clears the connected node, but the packet still came from this gateway
+            gateway_num = cast("int", self.get_own_node()["num"])
+            await self._startup_gate.pass_gate(ticket)
+            passed = True
+        finally:
+            if not passed:
+                self._startup_gate.abandon(ticket)
         return gateway_num
 
     def get_node_info(self, node_id: int) -> MeshNode | None:

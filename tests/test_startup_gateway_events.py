@@ -392,6 +392,57 @@ async def test_a_replay_queued_just_before_release_does_not_overtake_the_live_te
             await client.disconnect()
 
 
+async def test_an_earlier_live_text_keeps_its_turn_while_it_waits_for_confirmation(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A replay that reaches the gate first does not overtake a live text still resuming from confirmation."""
+    monkeypatch.setattr(api, "AioTcpConnection", lambda **_kwargs: StartupRadio())
+    client = api.MeshtasticApiClient(dict(DATA), hass, "entry", hold_events_until_released=True)
+    events = async_capture_events(hass, api.EVENT_MESHTASTIC_API_TEXT_MESSAGE)
+    confirmed = False
+    release_readiness = asyncio.Event()
+    ready_calls = 0
+
+    async def connected_node_ready() -> bool:
+        nonlocal ready_calls
+        ready_calls += 1
+        if ready_calls == 1:
+            # the live text's listener is still waiting for the gateway to be confirmed
+            await release_readiness.wait()
+        return True
+
+    monkeypatch.setattr(client, "get_own_node", lambda: {"num": GATEWAY_NUM} if confirmed else {})
+    monkeypatch.setattr(client._interface, "connected_node_ready", connected_node_ready)
+    node = interface_module.MeshNode.stub_node(PEER_NUM)
+    live_listener = client._interface._app_listeners[portnums_pb2.PortNum.TEXT_MESSAGE_APP][0]
+    replay_listener = client._interface._app_listeners[portnums_pb2.PortNum.STORE_FORWARD_APP][0]
+    live_task = asyncio.create_task(live_listener(node, client._interface._parse_mesh_packet(text_packet("hello", 7))))
+    replay_task: asyncio.Task[None] | None = None
+    try:
+        await wait_for(lambda: ready_calls == 1)
+
+        # the gateway is confirmed now: a replay of the same message reaches the gate
+        # while the live text's listener has not resumed from its confirmation wait
+        confirmed = True
+        replay_task = asyncio.create_task(
+            replay_listener(node, client._interface._parse_mesh_packet(replay_packet("hello", 7, packet_id=8)))
+        )
+        await asyncio.sleep(0)
+        client.release_startup_events()
+        release_readiness.set()
+        await asyncio.wait_for(asyncio.gather(live_task, replay_task), timeout=5)
+        await hass.async_block_till_done()
+
+        assert texts(events) == [("hello", GATEWAY_NUM, 7)]
+        assert events[0].data["data"]["store_forward"] is False
+    finally:
+        for task in (live_task, replay_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+
 async def test_the_gateway_confirmed_before_the_wait_is_kept_when_the_radio_reconnects(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
