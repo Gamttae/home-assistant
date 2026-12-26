@@ -1083,7 +1083,9 @@ async def test_api_text_message_event_carries_the_signal() -> None:
     client._hass = MagicMock()
     client._config_entry_id = "e1"
     node = MeshNode(id=ANNA, user_id="!a1b2c3d4", short_name="ANNA", long_name="Anna Hiking")
-    client._interface = SimpleNamespace(connected_node=lambda: {"num": GATEWAY}, find_node=lambda **_kwargs: node)
+    client._interface = SimpleNamespace(
+        connected_node=lambda: {"num": GATEWAY}, find_node=lambda **_kwargs: node, identity_refused=False
+    )
     client._store_forward_seen = {}
     client._startup_gate = api._StartupGate(held=False)
 

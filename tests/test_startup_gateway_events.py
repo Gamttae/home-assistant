@@ -443,6 +443,40 @@ async def test_an_earlier_live_text_keeps_its_turn_while_it_waits_for_confirmati
                     await task
 
 
+async def test_a_refusal_after_the_gateway_was_confirmed_publishes_nothing(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gateway refused while the text waits at the gate does not publish the text under its number."""
+    radio = StartupRadio()
+    radio.config_stream_packets = [startup_records()]
+    monkeypatch.setattr(api, "AioTcpConnection", lambda **_kwargs: radio)
+    client = api.MeshtasticApiClient(dict(DATA), hass, "entry", hold_events_until_released=True)
+    events = async_capture_events(hass, api.EVENT_MESHTASTIC_API_TEXT_MESSAGE)
+    connect = asyncio.create_task(client.connect())
+    try:
+        await asyncio.wait_for(connect, timeout=5)
+        radio.receive(text_packet("hello", 7))
+        await wait_for(
+            lambda: any(t.get_name().startswith("app-listener-") for t in client._interface._background_tasks)
+        )
+        await asyncio.sleep(0.05)
+
+        # the gateway is refused while the confirmed text is still waiting at the gate
+        client._interface._identity_refused.set()
+        client.release_startup_events()
+        await asyncio.sleep(0.05)
+        await hass.async_block_till_done()
+
+        assert texts(events) == []
+    finally:
+        if not connect.done():
+            connect.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await connect
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+
+
 async def test_the_gateway_confirmed_before_the_wait_is_kept_when_the_radio_reconnects(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:

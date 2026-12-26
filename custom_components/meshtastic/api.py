@@ -443,6 +443,9 @@ class MeshtasticApiClient:
             # clears the connected node, but the packet still came from this gateway
             gateway_num = cast("int", self.get_own_node()["num"])
             await self._startup_gate.pass_gate(ticket)
+            if self.identity_refused:
+                # refused while the packet waited for its turn: publish nothing
+                return None
             passed = True
         finally:
             if not passed:
