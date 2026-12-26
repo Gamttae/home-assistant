@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
@@ -46,8 +45,7 @@ def _client(nodes: dict[int, MeshNode]) -> MeshtasticApiClient:
     client._config_entry_id = "entry"
     client._interface = SimpleNamespace(connected_node=lambda: {"num": GATEWAY_NUM}, find_node=find_node)
     client._store_forward_seen = {}
-    client._events_released = asyncio.Event()
-    client._events_released.set()
+    client._startup_gate = api._StartupGate(held=False)
     return client
 
 

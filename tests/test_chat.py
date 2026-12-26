@@ -15,6 +15,7 @@ import pytest
 from homeassistant.helpers import device_registry as dr
 from pytest_homeassistant.common import MockConfigEntry, async_capture_events
 
+from custom_components.meshtastic import api
 from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConnection
 from custom_components.meshtastic.aiomeshtastic.errors import MeshRoutingError, MeshtasticError
 from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface, MeshNode, TelemetryType
@@ -1084,8 +1085,7 @@ async def test_api_text_message_event_carries_the_signal() -> None:
     node = MeshNode(id=ANNA, user_id="!a1b2c3d4", short_name="ANNA", long_name="Anna Hiking")
     client._interface = SimpleNamespace(connected_node=lambda: {"num": GATEWAY}, find_node=lambda **_kwargs: node)
     client._store_forward_seen = {}
-    client._events_released = asyncio.Event()
-    client._events_released.set()
+    client._startup_gate = api._StartupGate(held=False)
 
     def packet(reply_id: int = 0, **mesh: Any) -> SimpleNamespace:
         return SimpleNamespace(

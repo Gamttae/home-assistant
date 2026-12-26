@@ -346,6 +346,87 @@ async def test_startup_messages_reach_chat_and_logbook_once_after_full_setup(
                 await created[0].disconnect()
 
 
+async def test_a_replay_queued_just_before_release_does_not_overtake_the_live_text(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A live text waiting at the gate publishes before a replay whose task is queued just before release.
+
+    The interface creates the replay's listener task in the loop turn that can precede
+    the entry's release: the task has not run its first step yet when the gate opens,
+    so a single shared event would let the replay pass first, record itself as the
+    delivery, and skip the earlier live copy.
+    """
+    radio = StartupRadio()
+    radio.config_stream_packets = [startup_records()]
+    monkeypatch.setattr(api, "AioTcpConnection", lambda **_kwargs: radio)
+    client = api.MeshtasticApiClient(dict(DATA), hass, "entry", hold_events_until_released=True)
+    events = async_capture_events(hass, api.EVENT_MESHTASTIC_API_TEXT_MESSAGE)
+    connect = asyncio.create_task(client.connect())
+    try:
+        await asyncio.wait_for(connect, timeout=5)
+        radio.receive(text_packet("hello", 7))
+        await wait_for(
+            lambda: any(t.get_name().startswith("app-listener-") for t in client._interface._background_tasks)
+        )
+        await asyncio.sleep(0.05)
+
+        # the same message's Store & Forward replay is queued in this turn: its
+        # listener task exists but has not run its first step when the gate opens
+        node = client._interface.find_node(PEER_NUM)
+        parsed = client._interface._parse_mesh_packet(replay_packet("hello", 7, packet_id=8))
+        listener = client._interface._app_listeners[portnums_pb2.PortNum.STORE_FORWARD_APP][0]
+        replay_task = asyncio.create_task(listener(node, parsed))
+        client.release_startup_events()
+        await asyncio.wait_for(replay_task, timeout=5)
+        await hass.async_block_till_done()
+
+        assert texts(events) == [("hello", GATEWAY_NUM, 7)]
+        assert events[0].data["data"]["store_forward"] is False
+    finally:
+        if not connect.done():
+            connect.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await connect
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+
+
+async def test_the_gateway_confirmed_before_the_wait_is_kept_when_the_radio_reconnects(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reconnect while the text waits at the gate does not drop the gateway confirmed before it."""
+    radio = StartupRadio()
+    radio.config_stream_packets = [startup_records()]
+    monkeypatch.setattr(api, "AioTcpConnection", lambda **_kwargs: radio)
+    client = api.MeshtasticApiClient(dict(DATA), hass, "entry", hold_events_until_released=True)
+    events = async_capture_events(hass, api.EVENT_MESHTASTIC_API_TEXT_MESSAGE)
+    connect = asyncio.create_task(client.connect())
+    try:
+        await asyncio.wait_for(connect, timeout=5)
+        radio.receive(text_packet("hello", 7))
+        await wait_for(
+            lambda: any(t.get_name().startswith("app-listener-") for t in client._interface._background_tasks)
+        )
+        await asyncio.sleep(0.05)
+
+        # the radio reconnects while the text waits at the gate: the connected node is cleared
+        monkeypatch.setattr(client, "get_own_node", dict)
+        client.release_startup_events()
+
+        await wait_for(lambda: len(events) == 1)
+        await hass.async_block_till_done()
+        assert texts(events) == [("hello", GATEWAY_NUM, 7)]
+    finally:
+        if not connect.done():
+            connect.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await connect
+        monkeypatch.undo()
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+
+
 async def test_a_refused_gateway_ends_the_wait_instead_of_spinning(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:

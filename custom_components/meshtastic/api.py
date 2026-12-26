@@ -9,6 +9,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+from collections import deque
 from copy import deepcopy
 from datetime import timedelta
 from enum import StrEnum
@@ -130,6 +131,51 @@ class MeshtasticApiClientIdentityError(MeshtasticApiClientError):
     """The endpoint serves a different radio than the entry was set up for."""
 
 
+class _StartupGate:
+    """
+    Hold gateway-naming events until the entry setup has subscribed every listener.
+
+    Listeners wait at the gate in arrival order, and release lets them through one per
+    event loop turn. A listener whose task was created just before release (a packet
+    that already arrived) has not run its first step yet when the gate opens: setting
+    one shared event would let it pass ahead of an earlier packet's listener that is
+    already waiting, and for a Store & Forward replay of a message the earlier live
+    copy brought in, the replay would record itself as the delivery and suppress the
+    live copy.
+    """
+
+    def __init__(self, *, held: bool) -> None:
+        self._released = not held
+        self._waiters: deque[asyncio.Future[None]] = deque()
+        self._releasing = False
+
+    def release(self) -> None:
+        """Let the waiting listeners through, in arrival order."""
+        self._released = True
+        if not self._releasing:
+            self._releasing = True
+            self._release_next()
+
+    async def wait(self) -> None:
+        """Return once released and every waiter ahead has been let through."""
+        if self._released and not self._waiters and not self._releasing:
+            return
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiters.append(waiter)
+        await waiter
+
+    def _release_next(self) -> None:
+        # one waiter per loop turn: the woken listener publishes before the next
+        # waiter is woken, so a later arrival cannot overtake an earlier one
+        if not self._waiters:
+            self._releasing = False
+            return
+        waiter = self._waiters.popleft()
+        if not waiter.done():
+            waiter.set_result(None)
+        asyncio.get_running_loop().call_soon(self._release_next)
+
+
 class MeshtasticApiClient:
     def __init__(  # noqa: PLR0913
         self,
@@ -202,9 +248,7 @@ class MeshtasticApiClient:
         # subscribes Mesh Chat and the message logger only after connect() returns, so
         # an event published before then is missed by both. Entry setup holds them
         # until every listener is subscribed and then calls release_startup_events().
-        self._events_released = asyncio.Event()
-        if not hold_events_until_released:
-            self._events_released.set()
+        self._startup_gate = _StartupGate(held=hold_events_until_released)
 
         add_listener = self._interface.add_packet_app_listener
         add_listener(packet_type=portnums_pb2.PortNum.NODEINFO_APP, callback=self._on_node_info, as_dict=True)
@@ -293,7 +337,7 @@ class MeshtasticApiClient:
 
     def release_startup_events(self) -> None:
         """Publish the events held while the entry was setting up: every listener is subscribed now."""
-        self._events_released.set()
+        self._startup_gate.release()
 
     async def _async_wait_node_ready(self) -> None:
         # The readiness event is cleared whenever the connection drops or the node re-runs its config
@@ -367,9 +411,11 @@ class MeshtasticApiClient:
             if "num" not in self.get_own_node():
                 # a completed exchange that never identified the gateway names none
                 return None
-        await self._events_released.wait()
-        gateway_num = self.get_own_node().get("num")
-        return cast("int", gateway_num) if gateway_num is not None else None
+        # read the confirmed number before the wait: a reconnect during the wait
+        # clears the connected node, but the packet still came from this gateway
+        gateway_num = cast("int", self.get_own_node()["num"])
+        await self._startup_gate.wait()
+        return gateway_num
 
     def get_node_info(self, node_id: int) -> MeshNode | None:
         return self._interface.find_node(node_id=node_id)
